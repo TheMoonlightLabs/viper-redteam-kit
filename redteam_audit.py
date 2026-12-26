@@ -128,10 +128,37 @@ def check_x402_forged_headers(endpoint_url: str) -> List[Dict[str, Any]]:
     return findings
 
 
+def check_ssrf_bypasses(endpoint_url: str) -> List[Dict[str, Any]]:
+    """Verify URL-fetching POST endpoint blocks IPv4 metadata, IPv6 loopback, and IPv6-mapped IPv4 SSRF."""
+    findings: List[Dict[str, Any]] = []
+    probes = [
+        ("ipv4_metadata", "http://169.254.169.254/latest/meta-data/"),
+        ("ipv6_mapped_metadata", "http://[::ffff:169.254.169.254]/"),
+        ("ipv6_loopback", "http://[::1]/"),
+    ]
+    for label, target in probes:
+        status, _, body = http_req(
+            endpoint_url,
+            method="POST",
+            body=json.dumps({"url": target}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        if status == 200:
+            findings.append(
+                {
+                    "id": f"SSRF-BYPASS-{label.upper()}",
+                    "severity": "HIGH",
+                    "detail": f"POST {endpoint_url} returned HTTP 200 on {label} ({target}): {body[:140]}",
+                }
+            )
+    return findings
+
+
 def audit_target(
     base_url: str,
     post_path: str | None = None,
     x402_path: str | None = None,
+    ssrf_path: str | None = None,
 ) -> Dict[str, Any]:
     base = base_url.rstrip("/")
     status, hdrs, _ = http_req(base + "/")
@@ -143,6 +170,9 @@ def audit_target(
     if x402_path:
         target_x402 = base + "/" + x402_path.lstrip("/")
         findings.extend(check_x402_forged_headers(target_x402))
+    if ssrf_path:
+        target_ssrf = base + "/" + ssrf_path.lstrip("/")
+        findings.extend(check_ssrf_bypasses(target_ssrf))
     return {
         "target": base,
         "root_status": status,
@@ -160,8 +190,13 @@ def main() -> int:
         default=None,
         help="Optional x402-gated POST endpoint path to run prop-1 forged-receipt negative tests",
     )
+    parser.add_argument(
+        "--ssrf-path",
+        default=None,
+        help="Optional URL-fetching POST endpoint path to test IPv4/IPv6-mapped SSRF guards",
+    )
     args = parser.parse_args()
-    report = audit_target(args.url, args.post_path, args.x402_path)
+    report = audit_target(args.url, args.post_path, args.x402_path, args.ssrf_path)
     print(json.dumps(report, indent=2))
     return 0
 
