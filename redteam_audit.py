@@ -92,7 +92,47 @@ def check_null_json(endpoint_url: str) -> List[Dict[str, Any]]:
     return findings
 
 
-def audit_target(base_url: str, post_path: str | None = None) -> Dict[str, Any]:
+def check_x402_forged_headers(endpoint_url: str) -> List[Dict[str, Any]]:
+    """Verify x402 endpoint rejects missing, arbitrary, and dummy 128-hex forged payment headers (prop-1)."""
+    findings: List[Dict[str, Any]] = []
+    dummy_hex = "a" * 128
+    probes = [
+        ("missing_header", {}),
+        ("arbitrary_x_payment", {"X-PAYMENT": "fake-unverified-payment-test"}),
+        ("arbitrary_x_payment_receipt", {"X-Payment-Receipt": "fake-unverified-receipt-test"}),
+        (
+            "dummy_128hex_json",
+            {
+                "X-PAYMENT": json.dumps(
+                    {
+                        "asset": "USDC",
+                        "amount": 0.005,
+                        "signature": dummy_hex,
+                        "timestamp": 1798326000,
+                    }
+                )
+            },
+        ),
+    ]
+    for label, extra_hdrs in probes:
+        hdrs = {"Content-Type": "application/json", **extra_hdrs}
+        status, _, body = http_req(endpoint_url, method="POST", body=b"{}", headers=hdrs)
+        if status != 402:
+            findings.append(
+                {
+                    "id": f"X402-BYPASS-{label.upper()}",
+                    "severity": "CRITICAL" if status == 200 else "HIGH",
+                    "detail": f"POST {endpoint_url} returned HTTP {status} on {label} (expected 402): {body[:140]}",
+                }
+            )
+    return findings
+
+
+def audit_target(
+    base_url: str,
+    post_path: str | None = None,
+    x402_path: str | None = None,
+) -> Dict[str, Any]:
     base = base_url.rstrip("/")
     status, hdrs, _ = http_req(base + "/")
     findings = check_security_headers(hdrs)
@@ -100,6 +140,9 @@ def audit_target(base_url: str, post_path: str | None = None) -> Dict[str, Any]:
         target_post = base + "/" + post_path.lstrip("/")
         findings.extend(check_malformed_json(target_post))
         findings.extend(check_null_json(target_post))
+    if x402_path:
+        target_x402 = base + "/" + x402_path.lstrip("/")
+        findings.extend(check_x402_forged_headers(target_x402))
     return {
         "target": base,
         "root_status": status,
@@ -112,8 +155,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Defensive red-team HTTP API auditor")
     parser.add_argument("--url", required=True, help="Base HTTPS URL of target Worker/API")
     parser.add_argument("--post-path", default=None, help="Optional POST endpoint path to fuzz")
+    parser.add_argument(
+        "--x402-path",
+        default=None,
+        help="Optional x402-gated POST endpoint path to run prop-1 forged-receipt negative tests",
+    )
     args = parser.parse_args()
-    report = audit_target(args.url, args.post_path)
+    report = audit_target(args.url, args.post_path, args.x402_path)
     print(json.dumps(report, indent=2))
     return 0
 
